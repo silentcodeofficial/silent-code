@@ -1428,6 +1428,43 @@ function periodRange(kind, today, cFrom, cTo) {
   return { from: "", to: "", label: "كل الفترات" };
 }
 
+// ---- نسبة تطوير المشروع حسب التاريخ ----
+// settings.devHistory = [{id, from, percent}] — الأول from:"" يعني "من البداية". كل تغيير جديد يسري من تاريخه فقط ولا يمس ما قبله.
+function devSchedule(settings) {
+  const h = (settings && settings.devHistory) || [];
+  const list = h.map((e) => ({ id: e.id, from: e.from || "", percent: Number(e.percent) || 0 }));
+  if (!list.length) return [{ id: "dev_base", from: "", percent: Number(settings && settings.devPercent) || 0 }];
+  list.sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
+  list[0] = { ...list[0], from: "" };
+  return list;
+}
+function devPercentAt(settings, date) {
+  const sch = devSchedule(settings);
+  let p = sch[0].percent;
+  for (const e of sch) if (e.from <= date) p = e.percent;
+  return p;
+}
+function dayBefore(d) { const t = new Date(d + "T00:00:00Z"); t.setUTCDate(t.getUTCDate() - 1); return t.toISOString().slice(0, 10); }
+// يحسب نصيب التطوير لفترة [from,to] بجمع كل مقطع بنسبته
+function devShareForPeriod(full, from, to) {
+  const sch = devSchedule(full.settings);
+  let share = 0;
+  const parts = [];
+  sch.forEach((e, i) => {
+    const segStart = e.from;
+    const segEnd = i + 1 < sch.length ? dayBefore(sch[i + 1].from) : "";
+    const s0 = !from ? segStart : (segStart > from ? segStart : from);
+    let e0;
+    if (!to) e0 = segEnd; else if (!segEnd) e0 = to; else e0 = segEnd < to ? segEnd : to;
+    if (s0 && e0 && s0 > e0) return;
+    const sub = dataForPeriod(full, s0, e0);
+    const net = profitTotals(sub, full.equipment, s0, e0).operatingNetProfit;
+    share += net * (e.percent / 100);
+    parts.push({ from: s0, to: e0, percent: e.percent, net });
+  });
+  return { share, parts, multi: sch.length > 1 };
+}
+
 function profitTotals(data, fullEquipment, from, to) {
   const agg = computeAllProductAgg(data);
   const totalRevenue = agg.reduce((s, a) => s + a.revenue, 0);
@@ -1470,7 +1507,7 @@ function printPnL(label, t, partnerRows, devPercent, devShare) {
         ${row("− ضريبة القيمة المضافة المستحقة (مبيعات " + fmt(t.outputVat) + " − مشتريات " + fmt(t.inputVat) + ")", t.totalVat)}
         ${t.depInProfit ? row("− إهلاك الأصول الثابتة", t.depreciation) : ""}
         <div class="grand-total"><span>الربح التشغيلي الصافي</span><span><bdi>${fmt(t.operatingNetProfit)} ر.ع</bdi></span></div>
-        ${row("نصيب تطوير المشروع (" + devPercent + "%)", devShare)}
+        ${row("نصيب تطوير المشروع (" + devPercent + (typeof devPercent === "number" ? "%" : "") + ")", devShare)}
         ${partnerRows.map((p) => row(escHtml(p.name) + " — النصيب " + fmt(p.share) + " | المسحوب " + fmt(p.drawn), p.share - p.drawn)).join("")}
       </div></div>
       <div class="foot"><div class="foot-note">تقرير داخلي مستخرج من البرنامج. الشحن مبلغ تمرير ولا يدخل الإيراد ولا الربح. يُراجع مع محاسب قبل أي استخدام رسمي.</div></div>
@@ -1490,8 +1527,11 @@ function Dashboard({ data: full }) {
 
   const lowStock = data.materials.filter((m) => (Number(m.stock) || 0) <= (Number(m.minThreshold) || 0));
 
-  const devPercent = Number(data.settings.devPercent) || 0;
-  const devShare = totals.operatingNetProfit * (devPercent / 100);
+  const devCalc = useMemo(() => devShareForPeriod(full, from, to), [full, from, to]);
+  const devShare = devCalc.share;
+  const devPercent = devCalc.multi
+    ? (devCalc.parts.length === 1 ? devCalc.parts[0].percent : "حسب الفترة")
+    : devPercentAt(full.settings, today);
   const remaining = totals.operatingNetProfit - devShare;
   const partners = data.settings.partners || [];
   const partnerRows = partners.map((p) => {
@@ -1598,7 +1638,7 @@ function Dashboard({ data: full }) {
         </div>
         <div className="split-row">
           <div className="split-card">
-            <span>تطوير المشروع ({devPercent}%)</span>
+            <span>تطوير المشروع ({devPercent}{typeof devPercent === "number" ? "%" : ""})</span>
             <strong>{fmt(devShare)} ر.ع</strong>
           </div>
           {partnerRows.map((p) => (
@@ -5380,6 +5420,23 @@ function SettingsTab({ data, persist, currentUser }) {
   const [restoreMsg, setRestoreMsg] = useState("");
   const [lockInput, setLockInput] = useState((data.settings && data.settings.lockedUntil) || "");
   function setSettings(next) { persist({ ...data, settings: next }); }
+  const [devNew, setDevNew] = useState({ percent: "", from: muscatDate(new Date().toISOString()) });
+  function saveDev(list) {
+    const clean = list.map((e, i) => ({ id: e.id || uid("dev"), from: i === 0 ? "" : e.from, percent: Number(e.percent) || 0 }));
+    const nowP = devPercentAt({ devHistory: clean }, muscatDate(new Date().toISOString()));
+    setSettings({ ...s, devHistory: clean, devPercent: nowP });
+  }
+  function setDevPercent(i, v) {
+    const p = Math.min(100, Math.max(0, Number(v) || 0));
+    saveDev(devSchedule(s).map((e, k) => (k === i ? { ...e, percent: p } : e)));
+  }
+  function removeDevPeriod(i) { saveDev(devSchedule(s).filter((_, k) => k !== i)); }
+  function addDevPeriod() {
+    const p = Math.min(100, Math.max(0, Number(devNew.percent)));
+    const list = devSchedule(s).filter((e, k) => k === 0 || e.from !== devNew.from);
+    saveDev([...list, { id: uid("dev"), from: devNew.from, percent: p }]);
+    setDevNew({ percent: "", from: devNew.from });
+  }
 
   useEffect(() => {
     listBackupDates().then(setBackupDates).catch(() => setBackupDates([]));
@@ -5531,7 +5588,23 @@ function SettingsTab({ data, persist, currentUser }) {
 
       <div className="panel">
         <div className="panel-head"><h3>نسبة تطوير المشروع</h3><span className="panel-sub">من الربح التشغيلي الصافي، قبل توزيعه على الشركاء</span></div>
-        <Field label="النسبة %"><input type="number" min="0" max="100" value={s.devPercent} onChange={(e) => setSettings({ ...s, devPercent: e.target.value })} style={{ maxWidth: 140 }} /></Field>
+        <p className="field-hint" style={{ marginBottom: 10 }}>النسبة تُحسب على كل فترة حسب تاريخها. لو غيّرت النسبة من تاريخ معيّن، تسري على الأرباح من ذلك التاريخ فقط، والفترات السابقة تبقى بنسبتها.</p>
+        <div className="settings-list">
+          {devSchedule(s).map((e, i) => (
+            <div className="partner-row" key={e.id || i}>
+              <span style={{ minWidth: 150 }}>{i === 0 ? "من البداية" : "من " + e.from}</span>
+              <input type="number" min="0" max="100" style={{ maxWidth: 90 }} value={e.percent} onChange={(ev) => setDevPercent(i, ev.target.value)} />
+              <span className="field-hint">% للتطوير · {Math.max(0, 100 - (Number(e.percent) || 0))}% يتوزع على الشركاء</span>
+              {i > 0 && <button className="icon-btn danger" onClick={() => removeDevPeriod(i)}><Trash2 size={14} /></button>}
+            </div>
+          ))}
+        </div>
+        <div className="partner-row" style={{ marginTop: 12, alignItems: "end" }}>
+          <Field label="نسبة جديدة %"><input type="number" min="0" max="100" value={devNew.percent} onChange={(e) => setDevNew({ ...devNew, percent: e.target.value })} style={{ maxWidth: 110 }} /></Field>
+          <Field label="تسري من تاريخ"><input type="date" value={devNew.from} onChange={(e) => setDevNew({ ...devNew, from: e.target.value })} /></Field>
+          <button className="btn-primary" disabled={devNew.percent === "" || !devNew.from} onClick={addDevPeriod}><Plus size={16} /> تطبيق من هذا التاريخ</button>
+        </div>
+        <p className="field-hint" style={{ marginTop: 8 }}>تعديل رقم فترة موجودة يغيّر حسابها بأثر رجعي، أما «تطبيق من هذا التاريخ» فيبدأ فترة جديدة بدون المساس بالسابق.</p>
       </div>
 
       <div className="panel">
