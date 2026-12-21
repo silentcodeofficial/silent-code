@@ -3,7 +3,7 @@ import {
   LayoutDashboard, Boxes, Factory, Package, Receipt, Megaphone, AlertTriangle,
   Building2, Settings as SettingsIcon, Plus, Trash2, Printer, X, TrendingUp,
   TrendingDown, Loader2, ChevronLeft, Users, PackageX, Sparkles, AlertCircle,
-  ShoppingCart, Wallet, Pencil, Wrench, FileText, Globe, RefreshCw, PackageCheck, ShieldCheck
+  ShoppingCart, Wallet, Pencil, Wrench, FileText, Globe, RefreshCw, PackageCheck, ShieldCheck, Store
 } from "lucide-react";
 import {
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -226,6 +226,7 @@ function soldQtyExcludingInvoice(data, productId, excludeInvoiceId) {
   let qty = 0;
   data.invoices.forEach((inv) => {
     if (inv.id === excludeInvoiceId) return;
+    if (inv.source === "shelf") return; // مبيعات رف المحل تنخصم من مخزون الرف مو من المتاح أونلاين
     (inv.items || []).forEach((it) => { if (it.productId === productId) qty += Number(it.qty) || 0; });
   });
   return qty;
@@ -247,8 +248,23 @@ function isStockTracked(data, productId) {
 function adjustedQty(data, productId) {
   return (data.stockAdjustments || []).filter((a) => a.productId === productId).reduce((s, a) => s + (Number(a.qty) || 0), 0);
 }
+// ---- رف المحل: ما ننقله للرف ينخصم من المتاح أونلاين، ومبيعات كشف المحل تنخصم من مخزون الرف ----
+function shelfNetQty(data, productId) {
+  return (data.shelfTransfers || []).filter((t) => t.productId === productId).reduce((s, t) => s + (Number(t.qty) || 0), 0);
+}
+function shelfSoldQty(data, productId, excludeInvoiceId) {
+  let qty = 0;
+  (data.invoices || []).forEach((inv) => {
+    if (inv.source !== "shelf" || inv.id === excludeInvoiceId) return;
+    (inv.items || []).forEach((it) => { if (it.productId === productId) qty += Number(it.qty) || 0; });
+  });
+  return qty;
+}
+function shelfStock(data, productId, excludeInvoiceId) {
+  return shelfNetQty(data, productId) - shelfSoldQty(data, productId, excludeInvoiceId);
+}
 function availableToSell(data, productId, excludeInvoiceId) {
-  return producedQty(data, productId) + adjustedQty(data, productId) - soldQtyExcludingInvoice(data, productId, excludeInvoiceId) - sampledQty(data, productId) - lostQty(data, productId);
+  return producedQty(data, productId) + adjustedQty(data, productId) - soldQtyExcludingInvoice(data, productId, excludeInvoiceId) - sampledQty(data, productId) - lostQty(data, productId) - shelfNetQty(data, productId);
 }
 
 // تقريب لأقرب بيسة (0.001 ر.ع) — يمنع تراكم الكسور في الأرصدة
@@ -789,6 +805,8 @@ const AUDIT_AREAS = {
   branding: { label: "تأسيس", name: (x) => x.title, amount: (x) => Number(x.cost) || 0 },
   equipment: { label: "معدات", name: (x) => x.title, amount: (x) => Number(x.cost) || 0 },
   expenses: { label: "مصروف", name: (x) => x.title, amount: (x) => Number(x.amount) || 0 },
+  shelfStatements: { label: "كشف رف", name: (x) => `${x.shop || ""} ${x.from || ""} → ${x.to || ""}`.trim() },
+  shelfTransfers: { label: "نقل للرف", name: (x) => `${x.qty > 0 ? "نقل" : "إرجاع"} ${Math.abs(Number(x.qty) || 0)} — ${x.shop || ""}`.trim() },
   bankTxns: { label: "حركة حساب", name: (x) => `${x.kind}${x.note ? " — " + x.note : ""}`, amount: (x) => Number(x.amount) || Number(x.gross) || 0 },
   materials: { label: "مادة", name: (x) => x.name, addDelOnly: true },
   products: { label: "منتج", name: (x) => x.name, addDelOnly: true },
@@ -1321,6 +1339,7 @@ export default function CostingApp() {
       { id: "products", label: "المنتجات والوصفات", icon: Package },
       { id: "production", label: "دفعات الإنتاج", icon: Factory },
       { id: "finished", label: "المخزون الجاهز للبيع", icon: PackageCheck },
+      { id: "shelf", label: "رف المحل", icon: Store },
       { id: "losses", label: "خسائر التصنيع", icon: AlertTriangle },
     ] },
     { title: "المالية", items: [
@@ -1392,6 +1411,7 @@ export default function CostingApp() {
         {tab === "purchaseLog" && <PurchaseLogTab data={vd} />}
         {tab === "products" && <ProductsTab data={vd} persist={pv} currentUser={currentUser} />}
         {tab === "production" && <ProductionTab data={vd} persist={pv} currentUser={currentUser} />}
+        {tab === "shelf" && <ShelfTab data={data} persist={persist} currentUser={currentUser} />}
         {tab === "finished" && <FinishedStockTab data={vd} persist={pv} currentUser={currentUser} webState={webState} onPush={forcePushStock} />}
         {tab === "invoices" && <InvoicesTab data={data} persist={persist} currentUser={currentUser} />}
         {tab === "webOrders" && <WebOrdersTab data={data} webState={webState} onSync={syncWebOrders} onImport={importManualWebOrder} fulfil={fulfil} onReloadFulfil={loadFulfillment} onChangeStatus={changeFulfillment} transfers={transfers} onTransfer={transferAction} />}
@@ -2868,6 +2888,7 @@ function InvoicesTab({ data, persist, currentUser }) {
                   {inv.wasOnAccount && !inv.unpaid && inv.paidDate && <span className="badge green">دُفعت {inv.paidDate}</span>}
                   <span className="ticket-date">{inv.date}</span>
                   {inv.paymentMethod && !inv.unpaid && <span className="badge blue">{inv.paymentMethod}</span>}
+                  {inv.source === "shelf" && <span className="badge amber">رف المحل{inv.shop ? ` — ${inv.shop}` : ""}</span>}
                   {inv.marketer && inv.marketer.name && <span className="badge green">مسوّق: {inv.marketer.name}{inv.discountCode ? ` (${inv.discountCode})` : ""}</span>}
                   {inv.deliveryType === "delivery" && <span className="badge amber">توصيل</span>}
                   {inv.createdBy && <span className="badge green">{inv.createdBy}</span>}
@@ -3084,7 +3105,7 @@ function InvoiceEditor({ invoice, data, products, methods, allInvoices, onSave, 
     });
     const issues = {};
     Object.entries(requestedByProduct).forEach(([pid, qty]) => {
-      const avail = availableToSell(data, pid, inv.id);
+      const avail = inv.source === "shelf" ? shelfStock(data, pid, inv.id) : availableToSell(data, pid, inv.id);
       if (qty > avail) issues[pid] = { requested: qty, available: avail };
     });
     return issues;
@@ -3178,7 +3199,7 @@ function InvoiceEditor({ invoice, data, products, methods, allInvoices, onSave, 
           <div className="materials-list">
             {inv.items.map((it) => {
               const lineC = computed.items.find((x) => x.id === it.id) || {};
-              const avail = it.productId ? availableToSell(data, it.productId, inv.id) : null;
+              const avail = it.productId ? (inv.source === "shelf" ? shelfStock(data, it.productId, inv.id) : availableToSell(data, it.productId, inv.id)) : null;
               const issue = it.productId ? stockIssues[it.productId] : null;
               return (
                 <div className="invoice-item-block" key={it.id}>
@@ -3987,7 +4008,7 @@ function MarketersTab({ data }) {
   const manualRows = useMemo(() => {
     const by = new Map();
     ((data && data.invoices) || []).forEach((inv) => {
-      if (inv.source === "website" || isVoid(inv) || inv.unpaid) return;
+      if (inv.source === "website" || isVoid(inv) || (inv.unpaid && inv.source !== "shelf")) return;
       if (!inv.marketer || !inv.marketer.name) return;
       const d = String(inv.date || "");
       if (mode === "range" ? !(rangeOk && d >= rFrom && d <= rTo) : d.slice(0, 7) !== month) return;
@@ -5014,6 +5035,495 @@ function WebLinkPanel({ data, persist }) {
   );
 }
 
+/* ============================== رف المحل ============================== */
+
+// خطة الكشف: من (كم بيع من كل منتج) + (كم بيع على كل كود) تطلع الفواتير والعمولات. دالة صافية تنفّذ نفس الحساب للمعاينة والحفظ.
+function shelfCodeDefaults(info) {
+  if (!info) return null;
+  const disc = info.percent_off != null ? { type: "percent", value: Number(info.percent_off) } : (info.amount_off != null ? { type: "fixed", value: Number(info.amount_off) } : { type: "percent", value: 0 });
+  const comm = info.marketer_name ? (info.commission_type === "fixed" ? { type: "fixed", value: Number(info.commission_fixed) || 0 } : { type: "percent", value: Number(info.commission_percent) || 0 }) : null;
+  return { disc, comm, marketer: info.marketer_name || "" };
+}
+function shelfPlan(data, sf, codeInfo) {
+  const sold = [];
+  for (const p of data.products) {
+    const row = sf.prods[p.id] || {};
+    if (row.qty === "" || row.qty == null) continue;
+    const q = Number(row.qty);
+    if (!Number.isInteger(q) || q < 0) return { err: `«${p.name}»: الكمية لازم تكون رقم صحيح.` };
+    if (q === 0) continue;
+    const priceRaw = row.price !== "" && row.price != null ? row.price : p.sellingPrice;
+    const price = Number(priceRaw);
+    if (priceRaw === "" || priceRaw == null || !(price >= 0)) return { err: `«${p.name}»: اكتب سعر الوحدة.` };
+    const st = shelfStock(data, p.id);
+    if (q > st) return { err: `«${p.name}»: الكشف فيه ${q} والباقي على الرف ${st} فقط. سجّل النقل للرف أولاً أو صحّح الكمية.` };
+    sold.push({ productId: p.id, qty: q, price });
+  }
+  if (sold.length === 0) return { err: "اكتب كم انباع من كل منتج." };
+  const remaining = {};
+  sold.forEach((s) => { remaining[s.productId] = s.qty; });
+  const priceOf = Object.fromEntries(sold.map((s) => [s.productId, s.price]));
+  const codeRows = sf.codes.filter((r) => r.code.trim() || r.units !== "");
+  const resolved = [];
+  for (let i = 0; i < codeRows.length; i++) {
+    const r = codeRows[i], n = i + 1, code = r.code.trim().toUpperCase();
+    if (!code) return { err: `صف الكود ${n}: اكتب الكود.` };
+    const u = Number(r.units);
+    if (!Number.isInteger(u) || u <= 0) return { err: `الكود ${code}: اكتب عدد العبوات اللي انباعت عليه.` };
+    const info = codeInfo[code];
+    if (!info) return { err: `الكود ${code}: لسا ما انتحقق منه — اضغط «تحقق من الأكواد».`, needVerify: true };
+    if (info.missing) return { err: `الكود ${code} غير موجود في الموقع — تأكد من كتابته.` };
+    const d = shelfCodeDefaults(info.c);
+    const disc = { type: d.disc.type, value: r.disc !== "" && r.disc != null ? Number(r.disc) : d.disc.value };
+    const comm = d.comm ? { type: d.comm.type, value: r.comm !== "" && r.comm != null ? Number(r.comm) : d.comm.value } : null;
+    if (!(disc.value >= 0) || (comm && !(comm.value >= 0))) return { err: `الكود ${code}: قيمة الخصم أو العمولة غير صحيحة.` };
+    resolved.push({ row: r, code, units: u, disc, comm, marketer: d.marketer, productId: r.productId || "" });
+  }
+  // توزيع عبوات الكود على المنتجات: صف بمنتج محدد أولاً، وغيره يتوزع بنسبة المتبقي
+  const alloc = resolved.map(() => ({}));
+  for (let i = 0; i < resolved.length; i++) {
+    const rs = resolved[i];
+    if (!rs.productId) continue;
+    if (remaining[rs.productId] == null) return { err: `الكود ${rs.code}: المنتج المختار ما له مبيعات بالكشف.` };
+    if (rs.units > remaining[rs.productId]) return { err: `الكود ${rs.code}: عبواته (${rs.units}) أكثر من المباع من هذا المنتج (${remaining[rs.productId]}).` };
+    alloc[i][rs.productId] = rs.units; remaining[rs.productId] -= rs.units;
+  }
+  for (let i = 0; i < resolved.length; i++) {
+    const rs = resolved[i];
+    if (rs.productId) continue;
+    const pool = Object.entries(remaining).filter(([, q]) => q > 0);
+    const total = pool.reduce((s, [, q]) => s + q, 0);
+    if (rs.units > total) return { err: `الكود ${rs.code}: عبواته (${rs.units}) أكثر من اللي باقي من مبيعات الكشف (${total}) — راجع الأرقام.` };
+    let given = 0;
+    const parts = pool.map(([pid, q]) => { const exact = rs.units * q / total; const base = Math.floor(exact); given += base; return { pid, q, base, frac: exact - base }; });
+    let left = rs.units - given;
+    [...parts].sort((a, b) => b.frac - a.frac).forEach((p) => { if (left > 0 && p.base < p.q) { p.base += 1; left -= 1; } });
+    parts.forEach((p) => { if (p.base > 0) { alloc[i][p.pid] = p.base; remaining[p.pid] -= p.base; } });
+  }
+  const netPrice = (price, disc) => r3(disc.type === "percent" ? price * (1 - disc.value / 100) : Math.max(0, price - disc.value));
+  const invs = []; let revenue = 0, commission = 0, codeUnits = 0;
+  resolved.forEach((rs, i) => {
+    const items = Object.entries(alloc[i]).map(([pid, q]) => ({ productId: pid, qty: q, unitPrice: netPrice(priceOf[pid], rs.disc) }));
+    const rev = items.reduce((s, it) => s + r3(it.qty * it.unitPrice), 0);
+    revenue += rev; codeUnits += rs.units;
+    if (rs.comm) commission += rs.comm.type === "fixed" ? rs.units * rs.comm.value : rev * rs.comm.value / 100;
+    invs.push({ code: rs.code, disc: rs.disc, comm: rs.comm, marketer: rs.marketer, items });
+  });
+  const rest = Object.entries(remaining).filter(([, q]) => q > 0).map(([pid, q]) => ({ productId: pid, qty: q, unitPrice: priceOf[pid] }));
+  if (rest.length) { revenue += rest.reduce((s, it) => s + r3(it.qty * it.unitPrice), 0); invs.push({ code: "", items: rest }); }
+  return { err: "", invs, units: sold.reduce((s, x) => s + x.qty, 0), codeUnits, revenue: r3(revenue), commission: r3(commission) };
+}
+
+function ShelfTab({ data, persist, currentUser }) {
+  const methods = data.settings.paymentMethods || [];
+  const guard = (date) => { if (isLocked(data, date)) { alert(lockMsg(data)); return true; } return false; };
+  const n0 = (v) => Math.round(Number(v) || 0).toLocaleString("en-US");
+  const [confirmState, setConfirmState] = useState(null);
+  const [tf, setTf] = useState({ productId: "", dir: "to", qty: "", date: todayStr(), note: "" });
+  const [tErr, setTErr] = useState("");
+  const newCode = () => ({ id: uid("sc"), code: "", units: "", productId: "", disc: "", comm: "" });
+  const dayAfter = (d) => { const t = new Date(d + "T00:00:00Z"); t.setUTCDate(t.getUTCDate() + 1); return t.toISOString().slice(0, 10); };
+  const lastTo = useMemo(() => {
+    let m = "";
+    (data.shelfStatements || []).forEach((s) => { if ((s.to || s.date) > m) m = s.to || s.date; });
+    data.invoices.forEach((i) => { if (i.source === "shelf" && i.date > m) m = i.date; });
+    return m;
+  }, [data.shelfStatements, data.invoices]);
+  const [sf, setSf] = useState(() => ({ shop: (data.settings && data.settings.shelfShop) || "", from: lastTo ? dayAfter(lastTo) : todayStr(), to: todayStr(), due: "", note: "", prods: {}, codes: [newCode()], attachments: [] }));
+  const [sErr, setSErr] = useState("");
+  const [sBusy, setSBusy] = useState(false);
+  const [codeInfo, setCodeInfo] = useState({});
+  const [codesMsg, setCodesMsg] = useState("");
+  const [uploading, setUploading] = useState(0);
+  const [payS, setPayS] = useState(null);
+
+  const transfers = [...(data.shelfTransfers || [])].reverse();
+  const rows = data.products.map((p) => {
+    const moved = shelfNetQty(data, p.id), sold = shelfSoldQty(data, p.id);
+    return { p, moved, sold, left: moved - sold, online: availableToSell(data, p.id) };
+  });
+  const shelfInvs = data.invoices.filter((i) => i.source === "shelf" && !isVoid(i));
+  const totalOnShelf = rows.reduce((s, r) => s + Math.max(0, r.left), 0);
+  const soldUnits = rows.reduce((s, r) => s + r.sold, 0);
+  const dueTotal = r3(shelfInvs.filter((i) => i.unpaid).reduce((s, i) => s + invoiceComputed(i).grandTotal, 0));
+  const soldTotal = r3(shelfInvs.reduce((s, i) => s + invoiceComputed(i).grandTotal, 0));
+
+  /* ---- نقل / إرجاع ---- */
+  function addTransfer() {
+    setTErr("");
+    const q = Number(tf.qty);
+    if (!tf.productId) return setTErr("اختر المنتج.");
+    if (!Number.isInteger(q) || q <= 0) return setTErr("اكتب كمية صحيحة (رقم صحيح أكبر من صفر).");
+    if (!tf.date) return setTErr("حدد التاريخ.");
+    if (guard(tf.date)) return;
+    if (tf.dir === "to") {
+      const av = availableToSell(data, tf.productId);
+      if (q > av) return setTErr(`المتاح للبيع أونلاين ${n0(av)} فقط — ما تقدر تنقل أكثر منه.`);
+    } else {
+      const st = shelfStock(data, tf.productId);
+      if (q > st) return setTErr(`الباقي على الرف ${n0(st)} فقط.`);
+    }
+    persist({ ...data, shelfTransfers: [...(data.shelfTransfers || []), { id: uid("shf"), date: tf.date, productId: tf.productId, qty: tf.dir === "to" ? q : -q, shop: (sf.shop || (data.settings && data.settings.shelfShop) || "").trim(), note: tf.note.trim(), createdBy: currentUser?.name }] });
+    setTf({ ...tf, qty: "", note: "" });
+  }
+  function removeTransfer(t) {
+    if (guard(t.date)) return;
+    const rest = { ...data, shelfTransfers: (data.shelfTransfers || []).filter((x) => x.id !== t.id) };
+    if (shelfStock(rest, t.productId) < 0) { alert("ما تقدر تحذف هذا النقل: كشوف المحل المسجلة تحتاج هذي الكمية على الرف."); return; }
+    const a1 = availableToSell(data, t.productId), a2 = availableToSell(rest, t.productId);
+    if (a2 < 0 && a2 < a1) { alert("ما تقدر تحذف هذا الإرجاع: المتاح أونلاين ما يكفي."); return; }
+    setConfirmState({ message: "تأكيد حذف حركة النقل؟", onConfirm: () => persist(rest) });
+  }
+
+  /* ---- كشف المبيعات (مبسّط) ---- */
+  function setProd(pid, field, val) { setSf((f) => ({ ...f, prods: { ...f.prods, [pid]: { ...(f.prods[pid] || {}), [field]: val } } })); }
+  function setCode(id, field, val) { setSf((f) => ({ ...f, codes: f.codes.map((c) => (c.id === id ? { ...c, [field]: val } : c)) })); }
+  async function verifyCodes() {
+    setCodesMsg("");
+    setSBusy(true);
+    try {
+      const res = await listOffers();
+      const map = {};
+      (res.codes || []).forEach((c) => { map[String(c.code).toUpperCase()] = { c }; });
+      const next = {};
+      sf.codes.map((r) => r.code.trim().toUpperCase()).filter(Boolean).forEach((code) => { next[code] = map[code] || { missing: true }; });
+      setCodeInfo((old) => ({ ...old, ...next }));
+      setSBusy(false);
+      return { ...codeInfo, ...next };
+    } catch (e) {
+      setSBusy(false);
+      setCodesMsg("تعذر الاتصال بالموقع للتحقق من الأكواد. تأكد من الإنترنت وحاول مرة ثانية. (" + (e.message || e) + ")");
+      return null;
+    }
+  }
+  const plan = useMemo(() => shelfPlan(data, sf, codeInfo), [data, sf, codeInfo]);
+  const monthsDiffer = sf.from && sf.to && sf.from.slice(0, 7) !== sf.to.slice(0, 7);
+
+  async function handleFile(fileList) {
+    const file = fileList && fileList[0];
+    if (!file) return;
+    setUploading((n) => n + 1);
+    try {
+      const blob = await prepareInvoiceFileForUpload(file);
+      const fileName = `كشف-رف-${sanitizeForFileName(sf.shop || "المحل")}-${sanitizeForFileName(sf.to || todayStr())}-${uid("att")}.pdf`;
+      const { fileId, url } = await uploadToGoogleDrive(fileName, blob);
+      setSf((f) => ({ ...f, attachments: [...f.attachments, { id: uid("att"), label: "", fileName, url, fileId }] }));
+    } catch (e) {
+      console.error("statement upload error", e);
+      alert("صار خطأ أثناء رفع الملف لـ Google Drive، حاول مرة ثانية.");
+    }
+    setUploading((n) => n - 1);
+  }
+  function removeFormAtt(id) {
+    const att = sf.attachments.find((a) => a.id === id);
+    setSf((f) => ({ ...f, attachments: f.attachments.filter((a) => a.id !== id) }));
+    if (att && att.fileId) deleteFromGoogleDrive(att.fileId);
+  }
+
+  async function saveStatement() {
+    setSErr("");
+    const shop = sf.shop.trim();
+    if (!shop) return setSErr("اكتب اسم المحل.");
+    if (!sf.from || !sf.to) return setSErr("حدد فترة الكشف (من – إلى).");
+    if (sf.from > sf.to) return setSErr("بداية الفترة بعد نهايتها.");
+    if (guard(sf.to)) return;
+    let info = codeInfo;
+    if (sf.codes.some((r) => r.code.trim()) && sf.codes.some((r) => r.code.trim() && !codeInfo[r.code.trim().toUpperCase()])) {
+      info = await verifyCodes();
+      if (!info) return;
+    }
+    const pl = shelfPlan(data, sf, info);
+    if (pl.err) return setSErr(pl.err);
+    const sid = uid("shs");
+    let n = data.nextInvoiceNo;
+    const invs = pl.invs.map((g) => {
+      const inv = {
+        id: uid("inv"), number: n++, date: sf.to, customerName: shop, customerPhone: "",
+        paymentMethod: "", note: `كشف مبيعات الرف — ${shop} (${sf.from} → ${sf.to})${sf.note.trim() ? " — " + sf.note.trim() : ""}`,
+        discountType: "fixed", discountValue: "", unpaid: true, dueDate: sf.due || "",
+        deliveryType: "pickup", deliveryAddress: "", customerCountry: "OM", deliveryRegion: "", overheadUsage: [],
+        items: g.items.map((it) => ({ id: uid("it"), productId: it.productId, qty: it.qty, unitPrice: it.unitPrice, discount: "", free: false })),
+        source: "shelf", shop, shelfStatementId: sid, shelfPeriod: { from: sf.from, to: sf.to }, createdBy: currentUser?.name,
+      };
+      if (g.code) {
+        inv.discountCode = g.code; inv.codeNoDiscount = true; inv.shelfDiscount = g.disc;
+        if (g.comm) inv.marketer = { code: g.code, name: g.marketer, type: g.comm.type, percent: g.comm.type === "percent" ? g.comm.value : 0, fixed: g.comm.type === "fixed" ? g.comm.value : 0 };
+      }
+      return inv;
+    });
+    const stmt = { id: sid, shop, from: sf.from, to: sf.to, date: sf.to, due: sf.due || "", note: sf.note.trim(), attachments: sf.attachments, createdBy: currentUser?.name, createdAt: new Date().toISOString() };
+    persist({ ...data, invoices: [...data.invoices, ...invs], nextInvoiceNo: n, shelfStatements: [...(data.shelfStatements || []), stmt], settings: { ...data.settings, shelfShop: shop } });
+    setSf({ shop, from: dayAfter(sf.to), to: todayStr(), due: "", note: "", prods: {}, codes: [newCode()], attachments: [] });
+  }
+
+  /* ---- الكشوف المسجلة (الأرشيف) ---- */
+  const statements = useMemo(() => {
+    const by = new Map();
+    (data.shelfStatements || []).forEach((s) => by.set(s.id, { sid: s.id, rec: s, date: s.date || s.to, shop: s.shop, from: s.from, to: s.to, invs: [], units: 0, total: 0, unpaid: 0, due: s.due || "" }));
+    data.invoices.filter((i) => i.source === "shelf").forEach((i) => {
+      const k = i.shelfStatementId || i.id;
+      const g = by.get(k) || { sid: k, rec: null, date: i.date, shop: i.shop || i.customerName, from: (i.shelfPeriod || {}).from || "", to: (i.shelfPeriod || {}).to || i.date, invs: [], units: 0, total: 0, unpaid: 0, due: i.dueDate || "" };
+      g.invs.push(i);
+      if (!isVoid(i)) {
+        const c = invoiceComputed(i);
+        g.units += c.items.reduce((s, it) => s + (it.free ? 0 : it.qty), 0);
+        g.total += c.grandTotal;
+        if (i.unpaid) g.unpaid += c.grandTotal;
+      }
+      by.set(k, g);
+    });
+    return [...by.values()].map((g) => ({ ...g, total: r3(g.total), unpaid: r3(g.unpaid) })).sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+  }, [data.invoices, data.shelfStatements]);
+  function startPayS(g) { if (guard(todayStr())) return; setPayS({ sid: g.sid, date: todayStr(), method: methods[0] || "" }); }
+  function confirmPayS() {
+    const p = payS;
+    if (!p || !p.date || !p.method) return;
+    persist({ ...data, invoices: data.invoices.map((i) => (i.source === "shelf" && (i.shelfStatementId || i.id) === p.sid && i.unpaid && !isVoid(i) ? { ...i, unpaid: false, wasOnAccount: true, paidDate: p.date, paymentMethod: p.method, paidBy: currentUser?.name } : i)) });
+    setPayS(null);
+  }
+  async function addAttachmentTo(g, fileList) {
+    const file = fileList && fileList[0];
+    if (!file) return;
+    setUploading((n) => n + 1);
+    try {
+      const blob = await prepareInvoiceFileForUpload(file);
+      const fileName = `كشف-رف-${sanitizeForFileName(g.shop || "المحل")}-${sanitizeForFileName(g.to || g.date)}-${uid("att")}.pdf`;
+      const { fileId, url } = await uploadToGoogleDrive(fileName, blob);
+      const att = { id: uid("att"), label: "", fileName, url, fileId };
+      const list = data.shelfStatements || [];
+      const next = g.rec
+        ? list.map((s) => (s.id === g.sid ? { ...s, attachments: [...(s.attachments || []), att] } : s))
+        : [...list, { id: g.sid, shop: g.shop, from: g.from, to: g.to, date: g.date, due: g.due, note: "", attachments: [att], createdBy: currentUser?.name, createdAt: new Date().toISOString() }];
+      persist({ ...data, shelfStatements: next });
+    } catch (e) {
+      console.error("statement upload error", e);
+      alert("صار خطأ أثناء رفع الملف لـ Google Drive، حاول مرة ثانية.");
+    }
+    setUploading((n) => n - 1);
+  }
+  function removeAttachmentOf(g, att) {
+    persist({ ...data, shelfStatements: (data.shelfStatements || []).map((s) => (s.id === g.sid ? { ...s, attachments: (s.attachments || []).filter((a) => a.id !== att.id) } : s)) });
+    if (att.fileId) deleteFromGoogleDrive(att.fileId);
+  }
+  function removeStatement(g) {
+    if (g.invs.some((i) => guard(i.date))) return;
+    const anyPaid = g.invs.some((i) => !i.unpaid && !isVoid(i));
+    setConfirmState({
+      message: `تأكيد حذف كشف ${g.shop} (${g.from ? g.from + " → " : ""}${g.to}) و${g.invs.length} فاتورة معه؟${anyPaid ? " ⚠️ فيه فواتير مدفوعة — الحذف يلغي أثرها بالحسابات." : ""} الكميات ترجع لمخزون الرف، والملفات المرفقة تنحذف.`,
+      onConfirm: () => {
+        ((g.rec && g.rec.attachments) || []).forEach((a) => { if (a.fileId) deleteFromGoogleDrive(a.fileId); });
+        persist({ ...data, invoices: data.invoices.filter((i) => !(i.source === "shelf" && (i.shelfStatementId || i.id) === g.sid)), shelfStatements: (data.shelfStatements || []).filter((s) => s.id !== g.sid) });
+      },
+    });
+  }
+
+  const codeDefault = (r) => { const inf = codeInfo[r.code.trim().toUpperCase()]; return inf && inf.c ? shelfCodeDefaults(inf.c) : null; };
+
+  return (
+    <div className="page">
+      <ConfirmModal state={confirmState} onCancel={() => setConfirmState(null)} />
+      <PageHead eyebrow="المخزون" title="رف المحل" desc="انقل عبوات للرف (تنخصم من المتاح أونلاين فورًا ومخزون الموقع يتحدّث لوحده)، وسجّل كشف المحل لما يوصلك: كم انباع من كل منتج وكم انباع على كل كود — والبرنامج يسوي الفواتير والعمولات." />
+      <div className="kpi-row">
+        <div className="kpi-card"><Store size={16} className="kpi-icon" /><div className="kpi-label">الباقي على الرف (حسب السجلات)</div><div className="kpi-value">{n0(totalOnShelf)} <span className="unit">عبوة</span></div></div>
+        <div className="kpi-card"><PackageCheck size={16} className="kpi-icon" /><div className="kpi-label">المباع من الرف</div><div className="kpi-value">{n0(soldUnits)} <span className="unit">عبوة</span></div><div className="row-sub">{fmt(soldTotal)} ر.ع</div></div>
+        <div className="kpi-card" style={{ "--accent": "var(--danger)" }}><Wallet size={16} className="kpi-icon" /><div className="kpi-label">مستحق من المحل</div><div className="kpi-value">{fmt(dueTotal)} <span className="unit">ر.ع</span></div></div>
+      </div>
+
+      {data.products.length === 0 ? (
+        <Empty icon={Package} title="أضف منتج أولاً" sub="لازم يكون فيه منتجات عشان تنقلها للرف." />
+      ) : (
+        <>
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>المنتج</th><th>المنقول للرف</th><th>المباع (كشوف)</th><th>الباقي على الرف</th><th>المتاح أونلاين</th></tr></thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={r.p.id}>
+                    <td><strong>{r.p.name}</strong><div className="row-sub">{r.p.code}</div></td>
+                    <td className="num">{n0(r.moved)}</td>
+                    <td className="num">{n0(r.sold)}</td>
+                    <td className={`num ${r.left < 0 ? "neg" : ""}`}><strong>{n0(r.left)}</strong></td>
+                    <td className={`num ${r.online <= 0 ? "neg" : ""}`}>{n0(r.online)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="panel" style={{ marginTop: 14 }}>
+            <div className="panel-head"><h3>نقل للرف / إرجاع من الرف</h3><span className="panel-sub">أي نقل يخصم من المتاح للبيع أونلاين، والموقع يتحدّث بعد ثواني</span></div>
+            <div className="form-row four">
+              <Field label="العملية">
+                <select value={tf.dir} onChange={(e) => setTf({ ...tf, dir: e.target.value })}>
+                  <option value="to">نقل للرف</option>
+                  <option value="back">إرجاع من الرف للمخزن</option>
+                </select>
+              </Field>
+              <Field label="المنتج">
+                <select value={tf.productId} onChange={(e) => setTf({ ...tf, productId: e.target.value })}>
+                  <option value="">اختر منتج</option>
+                  {data.products.map((p) => <option key={p.id} value={p.id}>{productLabel(p)}</option>)}
+                </select>
+              </Field>
+              <Field label="الكمية"><input type="number" min="1" step="1" value={tf.qty} onChange={(e) => setTf({ ...tf, qty: e.target.value })} /></Field>
+              <Field label="التاريخ"><input type="date" value={tf.date} onChange={(e) => setTf({ ...tf, date: e.target.value })} /></Field>
+            </div>
+            <Field label="ملاحظة (اختياري)"><input value={tf.note} onChange={(e) => setTf({ ...tf, note: e.target.value })} placeholder="مثال: الدفعة الأولى للرف" /></Field>
+            {tErr && <div className="alert-banner" style={{ marginBottom: 10 }}><AlertCircle size={15} /> {tErr}</div>}
+            <button className="btn-primary" onClick={addTransfer}><Plus size={16} /> تسجيل</button>
+          </div>
+
+          <div className="panel" style={{ marginTop: 14 }}>
+            <div className="panel-head"><h3>تسجيل كشف المحل</h3><span className="panel-sub">3 خطوات: الفترة، كم انباع من كل منتج، كم انباع على كل كود</span></div>
+            <div className="form-row four">
+              <Field label="اسم المحل"><input value={sf.shop} onChange={(e) => setSf({ ...sf, shop: e.target.value })} /></Field>
+              <Field label="الكشف من تاريخ"><input type="date" value={sf.from} onChange={(e) => setSf({ ...sf, from: e.target.value })} /></Field>
+              <Field label="إلى تاريخ"><input type="date" value={sf.to} onChange={(e) => setSf({ ...sf, to: e.target.value })} /></Field>
+              <Field label="موعد استلام المبلغ (اختياري)"><input type="date" value={sf.due} onChange={(e) => setSf({ ...sf, due: e.target.value })} /></Field>
+            </div>
+            {monthsDiffer && <div className="alert-banner" style={{ marginBottom: 10 }}><AlertCircle size={15} /> الكشف يمتد على أكثر من شهر — المبيعات والعمولات تنحسب في شهر «إلى تاريخ». لو تبي توزيع أدق، سجّل كشفين.</div>}
+
+            <h4 style={{ margin: "14px 0 6px" }}>1) كم انباع من كل منتج (إجمالي الكشف)</h4>
+            <div className="mini-list">
+              {data.products.map((p) => {
+                const r = sf.prods[p.id] || {};
+                const left = shelfStock(data, p.id);
+                return (
+                  <div className="mini-list-row" key={p.id} style={{ gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                    <span style={{ flex: 1, minWidth: 150 }}><strong>{p.name}</strong> <span className="row-sub">على الرف: {n0(left)}</span></span>
+                    <input type="number" min="0" step="1" placeholder="0" value={r.qty ?? ""} onChange={(e) => setProd(p.id, "qty", e.target.value)} style={{ maxWidth: 90 }} aria-label={`عدد المباع من ${p.name}`} />
+                    <span className="row-sub">سعر الوحدة</span>
+                    <input type="number" min="0" step="0.001" placeholder={String(p.sellingPrice ?? "")} value={r.price ?? ""} onChange={(e) => setProd(p.id, "price", e.target.value)} style={{ maxWidth: 100 }} aria-label={`سعر ${p.name}`} />
+                  </div>
+                );
+              })}
+            </div>
+
+            <h4 style={{ margin: "16px 0 6px" }}>2) كم انباع على كل كود (اتركه فاضي لو ما فيه أكواد)</h4>
+            <p className="field-hint" style={{ margin: "0 0 8px" }}>اكتب الكود وعدد العبوات اللي انباعت عليه. الخصم والعمولة يتعبّون من إعدادات الكود الحالية، <b>وتقدر تغيّرهم لهذا الكشف</b> (مثلاً لو كان الكود وقتها 15% وصار 20%) — كل كشف يحفظ نسبته الخاصة ولا تتأثر الكشوف القديمة.</p>
+            <div className="mini-list">
+              {sf.codes.map((r) => {
+                const inf = codeInfo[r.code.trim().toUpperCase()];
+                const d = codeDefault(r);
+                return (
+                  <div className="mini-list-row" key={r.id} style={{ gap: 8, alignItems: "end", flexWrap: "wrap" }}>
+                    <Field label="الكود"><input dir="ltr" value={r.code} onChange={(e) => setCode(r.id, "code", e.target.value.toUpperCase())} style={{ maxWidth: 140 }} /></Field>
+                    <Field label="عدد العبوات"><input type="number" min="1" step="1" value={r.units} onChange={(e) => setCode(r.id, "units", e.target.value)} style={{ maxWidth: 90 }} /></Field>
+                    <Field label="منتج محدد؟ (اختياري)">
+                      <select value={r.productId} onChange={(e) => setCode(r.id, "productId", e.target.value)} style={{ maxWidth: 160 }}>
+                        <option value="">أي منتج (يتوزع تلقائيًا)</option>
+                        {data.products.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                      </select>
+                    </Field>
+                    {d && <Field label={`الخصم (${d.disc.type === "percent" ? "%" : "ر.ع"})`}><input type="number" min="0" step="0.001" placeholder={String(d.disc.value)} value={r.disc} onChange={(e) => setCode(r.id, "disc", e.target.value)} style={{ maxWidth: 90 }} /></Field>}
+                    {d && d.comm && <Field label={`العمولة (${d.comm.type === "percent" ? "%" : "ر.ع/عبوة"}) — ${d.marketer}`}><input type="number" min="0" step="0.001" placeholder={String(d.comm.value)} value={r.comm} onChange={(e) => setCode(r.id, "comm", e.target.value)} style={{ maxWidth: 90 }} /></Field>}
+                    {inf && inf.missing && <span className="badge amber">كود غير موجود</span>}
+                    {d && !d.comm && <span className="badge">بدون مسوّق</span>}
+                    {sf.codes.length > 1 && <button className="icon-btn danger" onClick={() => setSf({ ...sf, codes: sf.codes.filter((x) => x.id !== r.id) })}><Trash2 size={14} /></button>}
+                  </div>
+                );
+              })}
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "8px 0" }}>
+              <button className="btn-ghost" onClick={() => setSf({ ...sf, codes: [...sf.codes, newCode()] })}><Plus size={15} /> كود ثاني</button>
+              <button className="btn-ghost" onClick={verifyCodes} disabled={sBusy || !sf.codes.some((r) => r.code.trim())}><RefreshCw size={15} /> تحقق من الأكواد</button>
+            </div>
+            {codesMsg && <div className="alert-banner" style={{ marginBottom: 10 }}><AlertCircle size={15} /> {codesMsg}</div>}
+
+            <h4 style={{ margin: "16px 0 6px" }}>3) ملف الكشف (للأرشيف)</h4>
+            <p className="field-hint" style={{ margin: "0 0 8px" }}>صوّر الكشف أو ارفع ملفه — يتحول PDF مضغوط ويُحفظ في Google Drive ويظهر مع الكشف في الأرشيف.</p>
+            <div className="trip-costs">
+              {sf.attachments.map((att) => (
+                <div className="attachment-row" key={att.id}>
+                  <span className="num">📎 {att.fileName}</span>
+                  <a className="icon-btn" href={att.url} target="_blank" rel="noopener noreferrer">فتح</a>
+                  <button className="icon-btn danger" onClick={() => removeFormAtt(att.id)}><Trash2 size={14} /></button>
+                </div>
+              ))}
+              {uploading > 0 && <div className="attachment-row"><span className="num">جاري رفع الملف...</span></div>}
+              <input type="file" accept="image/*,application/pdf" onChange={(e) => { handleFile(e.target.files); e.target.value = ""; }} />
+            </div>
+
+            <div className="panel" style={{ margin: "14px 0", background: "var(--soft, #faf6ef)" }}>
+              {plan.err ? <span className="field-hint">{plan.err}</span> : (
+                <span>المعاينة: <b>{n0(plan.units)}</b> عبوة · على الأكواد <b>{n0(plan.codeUnits)}</b> · المبيعات <b>{fmt(plan.revenue)} ر.ع</b> · عمولات المسوّقين <b>{fmt(plan.commission)} ر.ع</b> · تُسجَّل {plan.invs.length} فاتورة</span>
+              )}
+            </div>
+            {sErr && <div className="alert-banner" style={{ margin: "10px 0" }}><AlertCircle size={15} /> {sErr}</div>}
+            <button className="btn-primary" onClick={saveStatement} disabled={sBusy || uploading > 0}>{sBusy ? <Loader2 size={16} className="spin" /> : <Plus size={16} />} حفظ الكشف</button>
+          </div>
+        </>
+      )}
+
+      {statements.length > 0 && (
+        <>
+          <h3 style={{ margin: "18px 0 8px" }}>أرشيف كشوف المحل</h3>
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>الفترة</th><th>المحل</th><th>العبوات</th><th>الإجمالي</th><th>الحالة</th><th>الملفات</th><th></th></tr></thead>
+              <tbody>
+                {statements.map((g) => (
+                  <React.Fragment key={g.sid}>
+                    <tr>
+                      <td>{g.from ? `${g.from} → ${g.to}` : g.to}</td><td>{g.shop}</td><td className="num">{n0(g.units)}</td><td className="num">{fmt(g.total)} ر.ع</td>
+                      <td>{g.unpaid > 0 ? <span className="badge amber">مستحق {fmt(g.unpaid)}{g.due ? ` · قبل ${g.due}` : ""}</span> : <span className="badge green">مدفوع</span>}</td>
+                      <td>
+                        {((g.rec && g.rec.attachments) || []).map((a) => (
+                          <span key={a.id} style={{ display: "inline-flex", gap: 4, alignItems: "center", marginInlineEnd: 6 }}>
+                            <a href={a.url} target="_blank" rel="noopener noreferrer">📎 فتح</a>
+                            <button className="icon-btn danger" onClick={() => removeAttachmentOf(g, a)}><Trash2 size={12} /></button>
+                          </span>
+                        ))}
+                        <label className="btn-ghost" style={{ cursor: "pointer" }}>+ ملف<input type="file" accept="image/*,application/pdf" style={{ display: "none" }} onChange={(e) => { addAttachmentTo(g, e.target.files); e.target.value = ""; }} /></label>
+                      </td>
+                      <td style={{ whiteSpace: "nowrap" }}>
+                        {g.unpaid > 0 && <button className="btn-ghost" onClick={() => startPayS(g)}>تسجيل استلام المبلغ</button>}
+                        <button className="icon-btn danger" onClick={() => removeStatement(g)}><Trash2 size={14} /></button>
+                      </td>
+                    </tr>
+                    {payS && payS.sid === g.sid && (
+                      <tr><td colSpan={7}>
+                        <div style={{ display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap" }}>
+                          <Field label="تاريخ استلام المبلغ"><input type="date" value={payS.date} onChange={(e) => setPayS({ ...payS, date: e.target.value })} /></Field>
+                          <Field label="دخل في"><select value={payS.method} onChange={(e) => setPayS({ ...payS, method: e.target.value })}>{methods.map((m) => <option key={m} value={m}>{m}</option>)}</select></Field>
+                          <button className="btn-primary" onClick={confirmPayS}>تأكيد</button>
+                          <button className="btn-ghost" onClick={() => setPayS(null)}>إلغاء</button>
+                        </div>
+                      </td></tr>
+                    )}
+                  </React.Fragment>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+
+      {transfers.length > 0 && (
+        <div className="table-wrap" style={{ marginTop: 14 }}>
+          <table>
+            <thead><tr><th>التاريخ</th><th>المنتج</th><th>الحركة</th><th>الملاحظة</th><th>بواسطة</th><th></th></tr></thead>
+            <tbody>
+              {transfers.map((t) => {
+                const prod = data.products.find((p) => p.id === t.productId);
+                return (
+                  <tr key={t.id}>
+                    <td>{t.date}</td><td>{prod?.name || "—"}</td>
+                    <td className={`num ${t.qty < 0 ? "neg" : ""}`}>{t.qty > 0 ? `نقل ${t.qty}` : `إرجاع ${Math.abs(t.qty)}`}</td>
+                    <td>{t.note}</td>
+                    <td>{t.createdBy && <span className="badge green">{t.createdBy}</span>}</td>
+                    <td><button className="icon-btn danger" onClick={() => removeTransfer(t)}><Trash2 size={14} /></button></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function FinishedStockTab({ data, persist, currentUser, webState, onPush }) {
   const LOW = 5;
   const [form, setForm] = useState({ productId: "", dir: "add", qty: "", note: "", date: todayStr() });
@@ -5027,10 +5537,11 @@ function FinishedStockTab({ data, persist, currentUser, webState, onPush }) {
     const sold = soldQtyExcludingInvoice(data, p.id, null);
     const samples = sampledQty(data, p.id);
     const lost = lostQty(data, p.id);
-    const avail = produced + adj - sold - samples - lost;
+    const onShelf = shelfNetQty(data, p.id);
+    const avail = produced + adj - sold - samples - lost - onShelf;
     const linked = mapped.has(p.id);
     const tracked = isStockTracked(data, p.id);
-    return { p, produced, adj, sold, samples, lost, avail, shown: Math.max(0, Math.floor(avail)), linked, tracked };
+    return { p, produced, adj, sold, samples, lost, onShelf, avail, shown: Math.max(0, Math.floor(avail)), linked, tracked };
   });
   const totalAvail = rows.reduce((s, r) => s + Math.max(0, r.avail), 0);
   const lowCount = rows.filter((r) => r.avail <= LOW).length;
@@ -5073,7 +5584,7 @@ function FinishedStockTab({ data, persist, currentUser, webState, onPush }) {
       ) : (
         <div className="table-wrap">
           <table>
-            <thead><tr><th>المنتج</th><th>المنتَج</th><th>تسويات</th><th>المبيعات</th><th>سامبلات</th><th>خسائر</th><th>المتاح للبيع</th><th>الموقع</th></tr></thead>
+            <thead><tr><th>المنتج</th><th>المنتَج</th><th>تسويات</th><th>المبيعات</th><th>سامبلات</th><th>خسائر</th><th>نُقل للرف</th><th>المتاح للبيع</th><th>الموقع</th></tr></thead>
             <tbody>
               {rows.map((r) => (
                 <tr key={r.p.id}>
@@ -5083,6 +5594,7 @@ function FinishedStockTab({ data, persist, currentUser, webState, onPush }) {
                   <td className="num">{n0(r.sold)}</td>
                   <td className="num">{n0(r.samples)}</td>
                   <td className="num">{n0(r.lost)}</td>
+                  <td className="num">{r.onShelf ? n0(r.onShelf) : "—"}</td>
                   <td className={`num ${r.avail <= 0 ? "neg" : ""}`}><strong>{n0(r.avail)}</strong>{r.avail > 0 && r.avail <= LOW ? <div><span className="badge amber">قليل</span></div> : r.avail <= 0 ? <div><span className="badge">نفذ</span></div> : null}</td>
                   <td>{!r.tracked ? <span className="badge amber" title="سجّل دفعة إنتاج أو تسوية جرد ليبدأ تتبّع مخزونه وإرساله للموقع">غير متتبَّع — مخزون الموقع كما هو</span> : r.linked ? <span className="badge green">يظهر {r.shown}</span> : <span className="badge amber" title="اربطه من لوحة «ربط المنتجات بالموقع» تحت">غير مربوط</span>}</td>
                 </tr>
