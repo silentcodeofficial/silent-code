@@ -3,7 +3,7 @@ import {
   LayoutDashboard, Boxes, Factory, Package, Receipt, Megaphone, AlertTriangle,
   Building2, Settings as SettingsIcon, Plus, Trash2, Printer, X, TrendingUp,
   TrendingDown, Loader2, ChevronLeft, Users, PackageX, Sparkles, AlertCircle,
-  ShoppingCart, Wallet, Pencil, Wrench, FileText, Globe, RefreshCw, PackageCheck, ShieldCheck, Store
+  ShoppingCart, Wallet, Pencil, Wrench, FileText, Globe, RefreshCw, PackageCheck, ShieldCheck, Store, ClipboardList
 } from "lucide-react";
 import {
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -123,6 +123,11 @@ function materialEvents(data, materialId) {
       const qty = Number(u.qty) || 0;
       if (u.materialId === materialId && qty > 0) ev.push({ kind: "use", date: inv.date || "", ord: 1, n: n++, qty });
     });
+  });
+  // جرد فعلي: الفرق بين المسجل والفعلي (موجب = انصرف أكثر من المسجل، سالب = لقينا أكثر)
+  (data.materialCounts || []).forEach((c) => {
+    const qty = Number(c.diffQty) || 0;
+    if (c.materialId === materialId && qty !== 0) ev.push({ kind: "use", date: c.date || "", ord: 2, n: n++, qty });
   });
   return ev.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.ord - b.ord || a.n - b.n));
 }
@@ -791,6 +796,7 @@ function dataForPeriod(data, from, to) {
     branding: data.branding.filter((b) => inR(b.date)),
     equipment: data.equipment.filter((e) => inR(e.date)),
     expenses: (data.expenses || []).filter((x) => inR(x.date)),
+    materialCounts: (data.materialCounts || []).filter((x) => inR(x.date)),
     purchases: data.purchases.filter((p) => inR(p.date)),
     bankTxns: (data.bankTxns || []).filter((t) => t.kind === "opening" || inR(t.date)),
   };
@@ -805,6 +811,7 @@ const AUDIT_AREAS = {
   branding: { label: "تأسيس", name: (x) => x.title, amount: (x) => Number(x.cost) || 0 },
   equipment: { label: "معدات", name: (x) => x.title, amount: (x) => Number(x.cost) || 0 },
   expenses: { label: "مصروف", name: (x) => x.title, amount: (x) => Number(x.amount) || 0 },
+  materialCounts: { label: "جرد مواد", name: (x) => `${x.materialName || ""} (${x.diffQty > 0 ? "نقص" : "زيادة"} ${Math.abs(Number(x.diffQty) || 0)})`.trim(), amount: (x) => Number(x.costTotal) || 0 },
   shelfStatements: { label: "كشف رف", name: (x) => `${x.shop || ""} ${x.from || ""} → ${x.to || ""}`.trim() },
   shelfTransfers: { label: "نقل للرف", name: (x) => `${x.qty > 0 ? "نقل" : "إرجاع"} ${Math.abs(Number(x.qty) || 0)} — ${x.shop || ""}`.trim() },
   bankTxns: { label: "حركة حساب", name: (x) => `${x.kind}${x.note ? " — " + x.note : ""}`, amount: (x) => Number(x.amount) || Number(x.gross) || 0 },
@@ -1500,10 +1507,11 @@ function profitTotals(data, fullEquipment, from, to) {
   const grossProfit = totalRevenue - totalCOGS;
   const totalFees = (data.bankTxns || []).filter((t) => t.kind === "settlement").reduce((a, t) => a + settlementFee(t), 0);
   const totalExpenses = (data.expenses || []).reduce((a, x) => a + (Number(x.amount) || 0), 0);
+  const totalCountLoss = (data.materialCounts || []).reduce((a, x) => a + (Number(x.costTotal) || 0), 0); // فروقات جرد المواد (استهلاك غير مسجل)
   const depreciation = depreciationInPeriod(fullEquipment, from, to);
   const depInProfit = !!(data.settings && data.settings.depreciationInProfit);
-  const operatingNetProfit = grossProfit - totalMarketing - totalLosses - totalCommission - totalVat - totalFees - totalExpenses - (depInProfit ? depreciation : 0);
-  return { agg, totalExpenses, totalFees, totalRevenue, totalCOGS, totalMarketing, totalLosses, totalCommission, outputVat, inputVat, totalVat, totalBranding, totalEquipmentAssets, grossProfit, depreciation, depInProfit, operatingNetProfit };
+  const operatingNetProfit = grossProfit - totalMarketing - totalLosses - totalCommission - totalVat - totalFees - totalExpenses - totalCountLoss - (depInProfit ? depreciation : 0);
+  return { agg, totalExpenses, totalCountLoss, totalFees, totalRevenue, totalCOGS, totalMarketing, totalLosses, totalCommission, outputVat, inputVat, totalVat, totalBranding, totalEquipmentAssets, grossProfit, depreciation, depInProfit, operatingNetProfit };
 }
 
 function printPnL(label, t, partnerRows, devPercent, devShare) {
@@ -1521,6 +1529,7 @@ function printPnL(label, t, partnerRows, devPercent, devShare) {
         ${row("= الربح الإجمالي", t.grossProfit, true)}
         ${row("− مصاريف التسويق والسامبلات", t.totalMarketing)}
         ${row("− خسائر التصنيع", t.totalLosses)}
+        ${t.totalCountLoss ? row("− فروقات جرد المواد", t.totalCountLoss) : ""}
         ${row("− عمولات المسوّقين", t.totalCommission)}
         ${row("− رسوم بوابة الدفع", t.totalFees)}
         ${row("− مصروفات أخرى", t.totalExpenses)}
@@ -1579,6 +1588,7 @@ function Dashboard({ data: full }) {
       { label: "عمولات المسوّقين", value: totals.totalCommission, color: "#8C6B3D", Icon: Users },
       { label: "رسوم بوابة الدفع (ثواني)", value: totals.totalFees, color: "#8C3D5A", Icon: Wallet },
       { label: "مصروفات أخرى", value: totals.totalExpenses, color: "#8C4B3D", Icon: Receipt },
+      { label: "فروقات جرد المواد", value: totals.totalCountLoss, color: "#B5651D", Icon: Boxes },
       ...(totals.depInProfit ? [{ label: "إهلاك الأصول", value: totals.depreciation, color: "#5C6A63", Icon: Wrench }] : []),
     ] },
     ...(receivablesList.length ? [{ title: "فواتير على الحساب (لم تُدفع)", items: [
@@ -1754,6 +1764,37 @@ function MaterialsTab({ data, persist, currentUser }) {
   const [purchase, setPurchase] = useState(null);
   const [showHistory, setShowHistory] = useState(false);
   const [confirmState, setConfirmState] = useState(null);
+  const [countForm, setCountForm] = useState(null);
+  const [showCounts, setShowCounts] = useState(false);
+  const counts = data.materialCounts || [];
+
+  function openCount(m) { setCountForm({ materialId: m.id, actual: "", date: todayStr(), note: "" }); }
+  function saveCount() {
+    const m = data.materials.find((x) => x.id === countForm.materialId);
+    if (!m || countForm.actual === "" || !(Number(countForm.actual) >= 0)) return;
+    if (isLocked(data, countForm.date)) { alert(lockMsg(data)); return; }
+    const recordedQty = Number(m.stock) || 0;
+    const actualQty = Number(countForm.actual);
+    const diffQty = Math.round((recordedQty - actualQty) * 1000) / 1000; // موجب = نقص (استهلاك غير مسجل)
+    if (diffQty === 0) { setCountForm(null); return; }
+    const avgCost = Number(m.avgCost) || 0;
+    const rec = {
+      id: uid("mcount"), date: countForm.date, materialId: m.id, materialName: m.name, unit: m.unit,
+      recordedQty, actualQty, diffQty, avgCost, costTotal: r3(diffQty * avgCost), note: countForm.note.trim(), createdBy: currentUser?.name,
+    };
+    persist({ ...data, materialCounts: [...counts, rec], materials: data.materials.map((x) => (x.id === m.id ? { ...x, stock: actualQty } : x)) });
+    setCountForm(null);
+  }
+  function removeCount(c) {
+    if (isLocked(data, c.date)) { alert(lockMsg(data)); return; }
+    setConfirmState({
+      message: `حذف جرد «${c.materialName}»؟ بيرجع المخزون ${c.diffQty > 0 ? "ينقص" : "يزيد"} ${Math.abs(c.diffQty)} ${c.unit || ""} كأن الجرد ما صار.`,
+      confirmLabel: "حذف الجرد",
+      onConfirm: () => {
+        persist({ ...data, materialCounts: counts.filter((x) => x.id !== c.id), materials: data.materials.map((x) => (x.id === c.materialId ? { ...x, stock: r3((Number(x.stock) || 0) + (Number(c.diffQty) || 0)) } : x)) });
+      },
+    });
+  }
 
   function saveMaterial(m) {
     const exists = data.materials.some((x) => x.id === m.id);
@@ -1878,6 +1919,7 @@ function MaterialsTab({ data, persist, currentUser }) {
                     <td className="num">{m.minThreshold || 0}</td>
                     <td>
                       <div style={{ display: "flex", gap: 6 }}>
+                        <button className="icon-btn" title="جرد فعلي" onClick={() => openCount(m)}><ClipboardList size={13} /></button>
                         <button className="icon-btn" onClick={() => setEditingMat(m)}><Pencil size={13} /></button>
                         <button className="icon-btn danger" onClick={() => removeMaterial(m.id)}><Trash2 size={13} /></button>
                       </div>
@@ -1941,6 +1983,70 @@ function MaterialsTab({ data, persist, currentUser }) {
           )
         )}
       </div>
+
+      {counts.length > 0 && (
+        <div className="panel" style={{ marginTop: 14 }}>
+          <button className="btn-ghost" onClick={() => setShowCounts(!showCounts)}>
+            <ChevronLeft size={14} className={`chev ${showCounts ? "open" : ""}`} />
+            {showCounts ? "إخفاء سجل الجرد" : `سجل الجرد الفعلي (${counts.length})`}
+          </button>
+          {showCounts && (
+            <div className="table-wrap" style={{ marginTop: 10 }}>
+              <table>
+                <thead><tr><th>التاريخ</th><th>المادة</th><th>المسجل</th><th>الفعلي</th><th>الفرق</th><th>القيمة</th><th>ملاحظة</th><th></th></tr></thead>
+                <tbody>
+                  {[...counts].reverse().map((c) => (
+                    <tr key={c.id}>
+                      <td>{c.date}</td><td className="strong">{c.materialName}</td>
+                      <td className="num">{c.recordedQty} {c.unit}</td><td className="num">{c.actualQty} {c.unit}</td>
+                      <td className={`num ${c.diffQty > 0 ? "neg" : "pos"}`}>{c.diffQty > 0 ? "نقص" : "زيادة"} {Math.abs(c.diffQty)}</td>
+                      <td className={`num ${c.costTotal > 0 ? "neg" : "pos"}`}>{fmt(Math.abs(c.costTotal))} ر.ع {c.costTotal > 0 ? "(مصروف)" : "(مكسب)"}</td>
+                      <td>{c.note}</td>
+                      <td><button className="icon-btn danger" onClick={() => removeCount(c)}><Trash2 size={13} /></button></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {countForm && (() => {
+        const m = data.materials.find((x) => x.id === countForm.materialId);
+        const rec = Number(m?.stock) || 0;
+        const has = countForm.actual !== "" && Number(countForm.actual) >= 0;
+        const diff = has ? Math.round((rec - Number(countForm.actual)) * 1000) / 1000 : 0;
+        const val = r3(diff * (Number(m?.avgCost) || 0));
+        const pctDiff = has && rec > 0 ? (diff / rec) * 100 : 0;
+        return (
+          <div className="modal-overlay" onClick={() => setCountForm(null)}>
+            <div className="modal" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
+              <div className="modal-head"><h3>جرد فعلي — {m?.name}</h3><button className="icon-btn" onClick={() => setCountForm(null)}><X size={18} /></button></div>
+              <div className="modal-body">
+                <div className="alert-banner" style={{ marginBottom: 10 }}>المسجل بالنظام الحين: <strong>{rec} {m?.unit}</strong>. اكتب الكمية اللي فعليًا موجودة عندك (اكتب 0 لو خلصت).</div>
+                <div className="form-row">
+                  <Field label={`الكمية الفعلية (${m?.unit || ""})`}><input type="number" min="0" step="any" value={countForm.actual} onChange={(e) => setCountForm({ ...countForm, actual: e.target.value })} autoFocus /></Field>
+                  <Field label="تاريخ الجرد"><input type="date" value={countForm.date} onChange={(e) => setCountForm({ ...countForm, date: e.target.value })} /></Field>
+                </div>
+                <Field label="ملاحظة (اختياري)"><input value={countForm.note} onChange={(e) => setCountForm({ ...countForm, note: e.target.value })} placeholder="مثال: خلص الكحول بعد الغسيل" /></Field>
+                {has && (
+                  <div className="calc-summary">
+                    <div><span>الفرق</span><strong>{diff === 0 ? "مطابق، ما فيه فرق" : `${diff > 0 ? "نقص" : "زيادة"} ${Math.abs(diff)} ${m?.unit || ""}`}</strong></div>
+                    {diff !== 0 && <div><span>{diff > 0 ? "يتسجل كمصروف/استهلاك" : "يتسجل كمكسب"}</span><strong>{fmt(Math.abs(val))} ر.ع</strong></div>}
+                    {diff > 0 && rec > 0 && <div><span>نسبة الفاقد من المسجل</span><strong>{pct(pctDiff)}</strong></div>}
+                  </div>
+                )}
+                {has && diff > 0 && pctDiff >= 5 && <div className="hint" style={{ marginTop: 8 }}>الفرق كبير نسبيًا — يمكن كمية المادة بالوصفة أقل من اللي تصرفه فعلًا؛ فكّر تعدّل الوصفة.</div>}
+              </div>
+              <div className="modal-foot">
+                <button className="btn-ghost" onClick={() => setCountForm(null)}>إلغاء</button>
+                <button className="btn-primary" onClick={saveCount} disabled={!has}>اعتماد الجرد</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {editingMat && <MaterialEditor material={editingMat} others={data.materials} onSave={saveMaterial} onClose={() => setEditingMat(null)} />}
       {purchase && (
@@ -2540,7 +2646,7 @@ function ProductionTab({ data, persist, currentUser }) {
   function buildBatchForm(product, materials) {
     const y = Number(product.batchYield) || 1;
     return {
-      id: uid("batch"), date: todayStr(), productId: product.id, unitsProduced: y, note: "",
+      id: uid("batch"), date: todayStr(), productId: product.id, unitsProduced: y, note: "", laborCost: "",
       lines: (product.recipe || []).filter((l) => l.materialId).map((l) => {
         const mat = materials.find((m) => m.id === l.materialId);
         return { materialId: l.materialId, qty: Number(l.qty) || 0, unitCost: mat ? Number(mat.avgCost) || 0 : 0 };
@@ -2571,15 +2677,30 @@ function ProductionTab({ data, persist, currentUser }) {
 
   function save() {
     if (shortages.length > 0) return;
-    const totalCost = form.lines.reduce((s, l) => s + (Number(l.qty) || 0) * (Number(l.unitCost) || 0), 0);
+    const materialsCost = form.lines.reduce((s, l) => s + (Number(l.qty) || 0) * (Number(l.unitCost) || 0), 0);
+    const laborCost = Math.max(0, Number(form.laborCost) || 0);
+    const totalCost = materialsCost + laborCost;
     const unitsProduced = Number(form.unitsProduced) || 0;
-    const batch = { ...form, totalCost, unitCost: unitsProduced > 0 ? totalCost / unitsProduced : 0, unitsProduced, createdBy: currentUser?.name };
+    const batch = { ...form, materialsCost, laborCost, totalCost, unitCost: unitsProduced > 0 ? totalCost / unitsProduced : 0, unitsProduced, createdBy: currentUser?.name };
     let materials = [...data.materials];
     form.lines.forEach((l) => {
       materials = materials.map((m) => (m.id === l.materialId ? { ...m, stock: (Number(m.stock) || 0) - (Number(l.qty) || 0) } : m));
     });
     persist({ ...data, materials, batches: [...data.batches, batch] });
     setForm(null);
+  }
+  const [laborEdit, setLaborEdit] = useState(null);
+  const batchMaterialsCost = (b) => (b.materialsCost != null ? Number(b.materialsCost) || 0 : (b.lines || []).reduce((s, l) => s + (Number(l.qty) || 0) * (Number(l.unitCost) || 0), 0));
+  function saveLabor() {
+    const b = data.batches.find((x) => x.id === laborEdit.id);
+    if (!b) return setLaborEdit(null);
+    if (isLocked(data, b.date)) { alert(lockMsg(data)); return; }
+    const materialsCost = batchMaterialsCost(b);
+    const laborCost = Math.max(0, Number(laborEdit.value) || 0);
+    const totalCost = materialsCost + laborCost;
+    const units = Number(b.unitsProduced) || 0;
+    persist({ ...data, batches: data.batches.map((x) => (x.id === b.id ? { ...x, materialsCost, laborCost, totalCost, unitCost: units > 0 ? totalCost / units : 0 } : x)) });
+    setLaborEdit(null);
   }
   function removeBatch(id) {
     setConfirmState({
@@ -2629,10 +2750,13 @@ function ProductionTab({ data, persist, currentUser }) {
                     <td>{b.date}</td>
                     <td className="strong">{product?.name || "—"}</td>
                     <td className="num">{b.unitsProduced}</td>
-                    <td className="num">{fmt(b.totalCost)} ر.ع</td>
+                    <td className="num">{fmt(b.totalCost)} ر.ع{Number(b.laborCost) > 0 && <div className="row-sub">منها أجر الشغل {fmt(b.laborCost)}</div>}</td>
                     <td className="num">{fmt(b.unitCost)} ر.ع</td>
                     <td>{b.createdBy && <span className="badge blue">{b.createdBy}</span>}</td>
-                    <td><button className="icon-btn danger" onClick={() => removeBatch(b.id)}><Trash2 size={13} /></button></td>
+                    <td style={{ whiteSpace: "nowrap" }}>
+                      <button className="icon-btn" title="تعديل أجر الشغل" onClick={() => setLaborEdit({ id: b.id, value: b.laborCost || "" })}><Pencil size={13} /></button>
+                      <button className="icon-btn danger" onClick={() => removeBatch(b.id)}><Trash2 size={13} /></button>
+                    </td>
                   </tr>
                 );
               })}
@@ -2687,17 +2811,37 @@ function ProductionTab({ data, persist, currentUser }) {
                 </div>
               )}
 
+              <Field label="أجر الشغل والتصنيع للدفعة (ر.ع)" hint="اختياري — يدخل في تكلفة الدفعة وتكلفة كل عبوة"><input type="number" min="0" step="0.001" value={form.laborCost} onChange={(e) => setForm({ ...form, laborCost: e.target.value })} /></Field>
               <Field label="ملاحظات (اختياري)"><input value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} /></Field>
 
-              <div className="calc-summary">
-                <div><span>التكلفة الإجمالية للدفعة</span><strong>{fmt(form.lines.reduce((s, l) => s + (Number(l.qty) || 0) * (Number(l.unitCost) || 0), 0))} ر.ع</strong></div>
-                <div><span>تكلفة الوحدة</span><strong>{fmt((form.lines.reduce((s, l) => s + (Number(l.qty) || 0) * (Number(l.unitCost) || 0), 0)) / (Number(form.unitsProduced) || 1))} ر.ع</strong></div>
-              </div>
+              {(() => {
+                const mc = form.lines.reduce((s, l) => s + (Number(l.qty) || 0) * (Number(l.unitCost) || 0), 0);
+                const lc = Math.max(0, Number(form.laborCost) || 0);
+                return (
+                  <div className="calc-summary">
+                    <div><span>تكلفة المواد</span><strong>{fmt(mc)} ر.ع</strong></div>
+                    <div><span>أجر الشغل</span><strong>{fmt(lc)} ر.ع</strong></div>
+                    <div><span>التكلفة الإجمالية للدفعة</span><strong>{fmt(mc + lc)} ر.ع</strong></div>
+                    <div><span>تكلفة الوحدة</span><strong>{fmt((mc + lc) / (Number(form.unitsProduced) || 1))} ر.ع</strong></div>
+                  </div>
+                );
+              })()}
             </div>
             <div className="modal-foot">
               <button className="btn-ghost" onClick={() => setForm(null)}>إلغاء</button>
               <button className="btn-primary" onClick={save} disabled={shortages.length > 0}>حفظ الدفعة</button>
             </div>
+          </div>
+        </div>
+      )}
+      {laborEdit && (
+        <div className="modal-overlay" onClick={() => setLaborEdit(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 420 }}>
+            <div className="modal-head"><h3>أجر الشغل للدفعة</h3><button className="icon-btn" onClick={() => setLaborEdit(null)}><X size={18} /></button></div>
+            <div className="modal-body">
+              <Field label="أجر الشغل والتصنيع (ر.ع)" hint="تنحسب التكلفة الإجمالية وتكلفة العبوة من جديد لهذي الدفعة"><input type="number" min="0" step="0.001" value={laborEdit.value} onChange={(e) => setLaborEdit({ ...laborEdit, value: e.target.value })} autoFocus /></Field>
+            </div>
+            <div className="modal-foot"><button className="btn-ghost" onClick={() => setLaborEdit(null)}>إلغاء</button><button className="btn-primary" onClick={saveLabor}>حفظ</button></div>
           </div>
         </div>
       )}
