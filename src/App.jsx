@@ -2703,9 +2703,19 @@ function ProductionTab({ data, persist, currentUser }) {
     setLaborEdit(null);
   }
   function removeBatch(id) {
+    const batch = data.batches.find((b) => b.id === id);
+    if (!batch) return;
+    if (isLocked(data, batch.date)) { alert(lockMsg(data)); return; }
+    const back = {};
+    (batch.lines || []).forEach((l) => { if (l.materialId) back[l.materialId] = (back[l.materialId] || 0) + (Number(l.qty) || 0); });
+    const names = Object.keys(back).map((mid) => { const m = data.materials.find((x) => x.id === mid); return m ? `${m.name} ${ledgerRound(back[mid])} ${m.unit || ""}` : null; }).filter(Boolean);
     setConfirmState({
-      message: "تأكيد حذف سجل الدفعة؟ (لن يرجع المخزون تلقائيًا)",
-      onConfirm: () => persist({ ...data, batches: data.batches.filter((b) => b.id !== id) }),
+      message: `تأكيد حذف الدفعة؟ بترجع المواد للمخزون تلقائيًا${names.length ? ": " + names.join("، ") : ""}. وبينقص من مخزون المنتج الجاهز ${Number(batch.unitsProduced) || 0} قطعة.`,
+      onConfirm: () => persist({
+        ...data,
+        batches: data.batches.filter((b) => b.id !== id),
+        materials: data.materials.map((m) => (back[m.id] ? { ...m, stock: ledgerRound((Number(m.stock) || 0) + back[m.id]) } : m)),
+      }),
     });
   }
 
