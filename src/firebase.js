@@ -56,6 +56,7 @@ const LIST_KEYS = [
   "stockAdjustments",
   "shelfTransfers",
   "shelfStatements",
+  "materialCounts",
   "auditLog",
 ];
 
@@ -75,6 +76,7 @@ export function defaultAppData() {
     stockAdjustments: [],
     shelfTransfers: [],
     shelfStatements: [],
+    materialCounts: [],
     auditLog: [],
     settings: {
       paymentMethods: [
