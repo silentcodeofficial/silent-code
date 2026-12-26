@@ -209,12 +209,40 @@ function productLiveEstimate(product, materials) {
   return { total, perUnit: total / y };
 }
 
-function productReferenceCost(data, productId) {
-  const batches = data.batches.filter((b) => b.productId === productId);
-  if (batches.length) {
-    const totalUnits = batches.reduce((s, b) => s + (Number(b.unitsProduced) || 0), 0);
-    const totalCost = batches.reduce((s, b) => s + (Number(b.totalCost) || 0), 0);
-    return { unitCost: totalUnits > 0 ? totalCost / totalUnits : 0, source: "batches" };
+// متوسط تكلفة القطعة بالمخزون الجاهز لحد تاريخ معيّن: كل دفعة تدخل بتكلفتها الفعلية (مواد + أجر شغل)،
+// والمبيع/السامبل/التالف يسحب بالمتوسط الحالي، فالمتوسط يتأثر بالدفعات الجديدة على المخزون الموجود بس.
+function movingAvgCost(data, productId, upToDate, excludeInvoiceId) {
+  const ev = [];
+  data.batches.forEach((b) => { if (b.productId === productId && (Number(b.unitsProduced) || 0) > 0) ev.push({ d: b.date || "", o: 0, add: true, q: Number(b.unitsProduced) || 0, c: Number(b.totalCost) || 0 }); });
+  (data.invoices || []).forEach((inv) => {
+    if (inv.id === excludeInvoiceId) return;
+    (inv.items || []).forEach((it) => { if (it.productId === productId) ev.push({ d: inv.date || "", o: 1, q: Number(it.qty) || 0 }); });
+  });
+  (data.losses || []).forEach((l) => { if (l.productId === productId) ev.push({ d: l.date || "", o: 1, q: Number(l.qty) || 0 }); });
+  (data.marketing || []).forEach((m) => {
+    if (m.type === "sample" && m.productId === productId) ev.push({ d: m.date || "", o: 1, q: Number(m.qty) || 0 });
+    if (m.type === "collab") (m.items || []).forEach((it) => { if (it.productId === productId) ev.push({ d: m.date || "", o: 1, q: Number(it.qty) || 0 }); });
+  });
+  ev.sort((a, b) => (a.d < b.d ? -1 : a.d > b.d ? 1 : a.o - b.o));
+  let onHand = 0, avg = 0, seen = false;
+  for (const e of ev) {
+    if (upToDate && e.d > upToDate) break;
+    if (e.add) {
+      const w = Math.max(onHand, 0);
+      avg = w + e.q > 0 ? (w * avg + e.c) / (w + e.q) : avg;
+      onHand += e.q; seen = true;
+    } else onHand -= e.q;
+  }
+  return seen ? avg : null;
+}
+
+function productReferenceCost(data, productId, upToDate, excludeInvoiceId) {
+  if (data.batches.some((b) => b.productId === productId)) {
+    const avg = movingAvgCost(data, productId, upToDate, excludeInvoiceId);
+    if (avg != null) return { unitCost: avg, source: "batches" };
+    // تاريخ قبل أول دفعة: نستخدم أول دفعة كمرجع
+    const first = data.batches.filter((b) => b.productId === productId).sort((a, b) => String(a.date).localeCompare(String(b.date)))[0];
+    return { unitCost: (Number(first.unitsProduced) || 0) > 0 ? (Number(first.totalCost) || 0) / Number(first.unitsProduced) : 0, source: "batches" };
   }
   const product = data.products.find((p) => p.id === productId);
   if (!product) return { unitCost: 0, source: "none" };
@@ -636,28 +664,30 @@ function invoiceCommission(inv) {
 }
 
 function productRevenueQty(data, productId) {
-  let qty = 0, revenue = 0, commission = 0, vat = 0;
+  let qty = 0, revenue = 0, commission = 0, vat = 0, cogsFrozen = 0, qtyNoCost = 0;
   data.invoices.forEach((inv) => {
     const computed = invoiceComputed(inv);
     computed.items.forEach((it) => {
       if (it.productId === productId) {
         qty += it.qty;
+        if (it.costAtSale != null && it.costAtSale !== "") cogsFrozen += it.qty * (Number(it.costAtSale) || 0); else qtyNoCost += it.qty;
         revenue += it.netRevenue;
         commission += itemCommission(inv, it);
         vat += vatOf(it.netRevenue);
       }
     });
   });
-  return { qty, revenue, commission, vat };
+  return { qty, revenue, commission, vat, cogsFrozen, qtyNoCost };
 }
 
 function computeAllProductAgg(data) {
   const totalRevenue = data.products.reduce((s, p) => s + productRevenueQty(data, p.id).revenue, 0);
   const totalGeneralMarketing = data.marketing.filter((m) => m.type === "collab" || !m.productId).reduce((s, m) => s + (m.type === "collab" ? (Number(m.fee) || 0) : (Number(m.cost) || 0)), 0);
   return data.products.map((p) => {
-    const { qty, revenue, commission, vat } = productRevenueQty(data, p.id);
+    const { qty, revenue, commission, vat, cogsFrozen, qtyNoCost } = productRevenueQty(data, p.id);
     const ref = productReferenceCost(data, p.id);
-    const cogs = qty * ref.unitCost;
+    // التكلفة المثبّتة وقت البيع، وما ما له تكلفة مثبّتة (فواتير لم تُحفظ بعد) يحسب بمتوسط الحين
+    const cogs = cogsFrozen + qtyNoCost * ref.unitCost;
     const direct = data.marketing.filter((m) => m.type !== "collab" && m.productId === p.id).reduce((s, m) => s + (Number(m.cost) || 0), 0)
       + data.marketing.filter((m) => m.type === "collab").reduce((s, m) => s + (m.items || []).filter((it) => it.productId === p.id).reduce((x, it) => x + (Number(it.cost) || 0), 0), 0);
     const allocatedGeneral = totalRevenue > 0 ? totalGeneralMarketing * (revenue / totalRevenue) : 0;
@@ -665,7 +695,7 @@ function computeAllProductAgg(data) {
     const lossesTotal = data.losses.filter((l) => l.productId === p.id).reduce((s, l) => s + (Number(l.costTotal) || 0), 0);
     const grossProfit = revenue - cogs;
     const netProfit = grossProfit - marketingTotal - lossesTotal - commission - vat;
-    return { product: p, qty, revenue, unitCost: ref.unitCost, costSource: ref.source, cogs, marketingTotal, lossesTotal, commission, vat, grossProfit, netProfit };
+    return { product: p, qty, revenue, unitCost: qty > 0 ? cogs / qty : ref.unitCost, costSource: ref.source, cogs, marketingTotal, lossesTotal, commission, vat, grossProfit, netProfit };
   });
 }
 
@@ -800,6 +830,36 @@ function dataForPeriod(data, from, to) {
     purchases: data.purchases.filter((p) => inR(p.date)),
     bankTxns: (data.bankTxns || []).filter((t) => t.kind === "opening" || inR(t.date)),
   };
+}
+
+// تثبيت تكلفة القطعة وقت البيع على كل بند فاتورة (costAtSale): ما تتغير بعدها مهما تغيرت الدفعات
+function stampInvoiceCosts(prev, next) {
+  if (!next || !Array.isArray(next.invoices) || !next.invoices.length) return next;
+  const prevById = new Map(((prev && prev.invoices) || []).map((i) => [i.id, i]));
+  let changed = false;
+  const invoices = next.invoices.map((inv) => {
+    const old = prevById.get(inv.id);
+    let touched = false;
+    const items = (inv.items || []).map((it, idx) => {
+      if (!it.productId) return it;
+      if (it.costAtSale != null && it.costAtSale !== "") return it;
+      const oldIt = old && ((old.items || []).find((x) => x.id === it.id) || (old.items || [])[idx]);
+      if (oldIt && oldIt.productId === it.productId && oldIt.costAtSale != null && oldIt.costAtSale !== "") { touched = true; return { ...it, costAtSale: oldIt.costAtSale }; }
+      let cost;
+      if (old && oldIt && oldIt.productId === it.productId) {
+        // فاتورة قديمة بدون تكلفة مثبّتة: نثبّتها مرة وحدة بمتوسط قبل هذا التعديل
+        cost = productReferenceCost(prev, it.productId).unitCost;
+      } else {
+        cost = productReferenceCost(next, it.productId, inv.date || "9999-12-31", inv.id).unitCost;
+      }
+      touched = true;
+      return { ...it, costAtSale: r3(cost) };
+    });
+    if (!touched) return inv;
+    changed = true;
+    return { ...inv, items };
+  });
+  return changed ? { ...next, invoices } : next;
 }
 
 const AUDIT_AREAS = {
@@ -1032,6 +1092,7 @@ export default function CostingApp() {
   // opts.replace: استبدال كامل (استعادة نسخة) — opts.actor: اسم المنفذ بسجل التعديلات — opts.noAudit
   async function persist(next, opts = {}) {
     const prev = dataRef.current ?? data;
+    if (!opts.replace) next = stampInvoiceCosts(prev, next);
     if (!opts.noAudit && !opts.replace) {
       const entries = buildAudit(prev, next, opts.actor || actorName(prev));
       if (entries.length) next = { ...next, auditLog: [...(next.auditLog || prev.auditLog || []), ...entries].slice(-1500) };
